@@ -235,3 +235,11 @@ www.catcam.app {
 trades.{$BASE_DOMAIN} {
     reverse_proxy trade-desk-web:8790
 }
+
+# IBKR 2FA intake for the trade-desk gateway daemon. Same fail-closed SSO
+# gate inside the app: no estate session -> 404 (existence unconfirmed).
+# Igor pastes his IB Key code here; the otpd daemon injects it into the
+# gateway's Second Factor dialog over authenticated VNC.
+otp.{$BASE_DOMAIN} {
+    reverse_proxy 172.17.0.1:8791
+}

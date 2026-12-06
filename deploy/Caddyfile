@@ -223,3 +223,15 @@ catcam.app {
 www.catcam.app {
     redir https://catcam.app{uri} permanent
 }
+
+# Igor's live trade tracker. The app behind this route is a read-only
+# snapshot viewer with NO write endpoints and a fail-closed SSO gate (no
+# estate session -> 404 for everything, existence unconfirmed). Caddy adds
+# nothing here - the gating lives in the app so it applies identically on
+# direct container access. Two layers: the app can only ever serve
+# snapshot.json (tiers + %, no EUR, no contract counts), and the private
+# IBKR connector that produces that snapshot is on a network this route
+# cannot reach.
+trades.{$BASE_DOMAIN} {
+    reverse_proxy trade-desk-web:8790
+}

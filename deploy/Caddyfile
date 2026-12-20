@@ -1,219 +1,43 @@
-# Automatic HTTPS (Let's Encrypt) for both apps. Point two DNS A-records at
-# the EC2 elastic IP and set the domains here. WebRTC mic access REQUIRES https.
-
-# Estate pages opt in to same-site prerendering: eco-nav.js plants speculation
-# rules, Chrome pre-renders the app behind the tab the visitor hovers, and the
-# click swaps to an already-built page · the bar reads as one static object.
-# Credentialed, because the estate cookie has to ride into the prerender.
-(prerenderable) {
-    header Supports-Loading-Mode credentialed-prerender
+# Keep the old web properties offline. Retain the hostnames for HTTPS
+# and return Gone on every path without forwarding to the old services.
+(retired) {
+    header Cache-Control "no-store"
+    respond 410
 }
 
-# Apex: the landing/portal page (static). Left-pane tabs load the apps below.
-{$BASE_DOMAIN} {
-    import prerenderable
-    root * /srv/landing
-    # no-cache = store but revalidate: without it browsers cache these files
-    # on mtime heuristics and a deploy leaves visitors on a stale portal.
-    # file_server's ETag makes revalidation a cheap 304.
-    header Cache-Control no-cache
-    file_server
-}
-
-www.{$BASE_DOMAIN} {
-    redir https://{$BASE_DOMAIN}{uri} permanent
-}
-
-desk.{$BASE_DOMAIN} {
-    import prerenderable
-    reverse_proxy desk:8000
-}
-
-gex.{$BASE_DOMAIN} {
-    import prerenderable
-    reverse_proxy gex-api:3000
-}
-
-obs.{$BASE_DOMAIN} {
-    import prerenderable
-    reverse_proxy observatory:8321
-}
-
-bank.{$BASE_DOMAIN} {
-    import prerenderable
-    # The issuer API is a SERVICE-TO-SERVICE interface, and it was answering the
-    # public internet with no credential of any kind: POST /issuer/v1/authorizations
-    # from anywhere returned "need instrument, authorization_id, amount", a
-    # validation error rather than a refusal, which is an invitation to supply
-    # them. minipay reaches it as http://minibank:8080 over the compose network,
-    # so it has never needed to be published at all.
-    #
-    # 404 rather than 403: a 403 confirms the route exists, and the first thing
-    # anyone does with a confirmed route is look for the way in.
-    @issuer path /issuer/*
-    respond @issuer 404
-    reverse_proxy minibank:8080
-}
-
-# The broker gets its OWN HOSTNAME, and the reason is worth writing down
-# because the obvious alternative looks cheaper and is wrong.
-#
-# The tempting option is a path prefix on the bank host:
-#
-#     handle_path /broker/* { reverse_proxy minibank-broker:8091 }
-#     handle { reverse_proxy minibank:8080 }
-#
-# handle_path (stripping) is mandatory there, because BrokerApi registers the
-# literal prefix "/portfolio" and substrings it off — a non-stripping handle
-# forwards /broker/portfolio, which matches no createContext at all and 404s
-# before any handler runs. But stripping is exactly what breaks it: the page
-# fetches ABSOLUTE, root-anchored paths (/api/portfolio, /api/orders,
-# /api/watchlist, /health), and a URL path prefix is not part of origin
-# resolution. So fetch("/api/portfolio?customer=10") resolves against
-# https://bank.b4rruf3t.com/, misses /broker/*, falls to the catch-all, and
-# lands on the LEDGER — which registers that exact path itself.
-#
-# That is the dangerous part. It is not a 404. It is a 200 with a completely
-# different schema: the ledger answers {main,savings,card,btc,...} where the
-# page expects {customer,aggregate,holdings}. The page's fetch helper only
-# flags an error on !r.ok, so a 200 sails through, drawHeader reads
-# p.aggregate.marketValue, throws inside an async function, and the loading
-# skeleton shimmers forever with nothing in the console the user will see.
-# Both handlers even take the same ?customer= parameter, so nothing upstream
-# notices the mismatch. /health is worse than cosmetic: it exists to turn the
-# banner red if the venue is ever REAL, and a 404 leaves "Simulated book" on
-# screen — a warning that fails on the wrong side.
-#
-# Fixing that means either rewriting all four call sites onto a prefixed base
-# URL, or per-endpoint carve-outs at the edge, and the carve-outs cannot work:
-# the portfolio page needs the BROKER's /api/portfolio while the bank's own
-# index.html needs the LEDGER's, on what would be the same origin.
-#
-# A subdomain makes all four fetches same-origin against the broker, needs
-# zero code changes, and cannot collide because the ledger is not on this
-# host. Cost is one DNS A-record at the same elastic IP; Let's Encrypt issues
-# on first hit like every other block here.
-#
-# Upstream is minibank-broker:8091 — a separate compose service with no host
-# port mapping, NOT minibank:8091, which is a different container.
-#
-# NOTE, and it is the real one: this makes the broker PUBLIC, and BrokerApi
-# still falls back to ?customer= when no Authorization header is present, so
-# ?customer=11 reads and trades another customer's book. CallerIdentity is
-# wired and permissive by design; the day this hostname is announced, the
-# enforcement decision has to be made. A path prefix would have exposed the
-# same hole — this option just makes the exposure a deliberate act.
-broker.{$BASE_DOMAIN} {
-    import prerenderable
-    # The broker serves /portfolio and nothing at /, so the bare hostname
-    # answered 404 to anyone who typed it or followed a shared link. The
-    # subdomain exists FOR the portfolio, so it may as well say so.
-    redir / /portfolio permanent
-
-    reverse_proxy minibank-broker:8091
-}
-
-# One hostname, three services behind it, routed by path. The browser sees a
-# single origin; /api/analytics is answered by a different process with a
-# different database from everything else on this host. Path routing at the
-# edge is what lets a service be split out without the front end noticing.
-mart.{$BASE_DOMAIN} {
-    import prerenderable
-    handle /api/analytics/* {
-        reverse_proxy minimart:8083
-    }
-    handle {
-        reverse_proxy minimart:8081
-    }
-}
-
-pay.{$BASE_DOMAIN} {
-    import prerenderable
-    reverse_proxy minimart:8082
-}
-
-# The app teaches retrieval augmented generation, so the hostname says so.
-rag.{$BASE_DOMAIN} {
-    import prerenderable
-    reverse_proxy miniask:8410
-}
-
-warehouse.{$BASE_DOMAIN} {
-    import prerenderable
-    reverse_proxy miniwarehouse:8420
-}
-
-# The console's public name is minispark, so the hostname says spark. The
-# container serves measured history only (BENCH_MODE=replay).
-spark.{$BASE_DOMAIN} {
-    import prerenderable
-    reverse_proxy analytics:8090
-}
-
-# analytics. was the launch name; links to it exist in the wild, so it stays
-# as a redirect. Same one-canonical-hostname policy as ask. below.
-analytics.{$BASE_DOMAIN} {
-    redir https://spark.{$BASE_DOMAIN}{uri} permanent
-}
-
-# ask. was the launch name and links to it exist in the wild, so it stays as
-# a redirect. A redirect rather than a second reverse_proxy so there is exactly
-# one canonical hostname: two live hostnames for one app means two sets of
-# links and no way to tell which one people actually use.
-ask.{$BASE_DOMAIN} {
-    redir https://rag.{$BASE_DOMAIN}{uri} permanent
-}
-
-# Anyone hitting the raw IP gets sent to the real site (secure context needed
-# for mic + crypto APIs anyway).
-:80 {
-    redir https://desk.{$BASE_DOMAIN}{uri} permanent
-}
-
-# auth.b4rruf3t.com is the estate's front door.
-# TLS terminates here like everywhere else; the estate cookie this service
-# sets (Domain=.b4rruf3t.com, Secure) only travels over HTTPS, which is
-# exactly what this block guarantees.
-auth.{$BASE_DOMAIN} {
-    reverse_proxy sso:8090
-}
-
-# A private, password-gated tool. Unlike every block above it, this one is not
-# part of the estate: nothing links to it, it is absent from the eco-nav bar
-# and from the portal, and its hostname is NOT written down here.
-#
-# The hostname comes from the environment (set in deploy/.env, which is not in
-# this repo) because this repo is public and the rest of the estate is a
-# portfolio. Keeping the two unassociated is the point.
-#
-# What that does NOT do is make the hostname secret. Let's Encrypt publishes
-# every name it signs to the certificate transparency logs within seconds, and
-# bots read those logs continuously: this host was getting /.git/HEAD probes
-# within a minute of its first certificate. Unlisted is not hidden. The
-# password is the only thing protecting it, so treat it as the only thing
-# protecting it.
-#
-# Two credentials, and neither is the other's fallback: a reader has a password
-# and a signed cookie, the client that feeds it has a bearer token and never
-# gets a session.
-{$PRIVATE_HOST:private.localhost} {
-    reverse_proxy glance:8330
-}
-
-# CatCam product page: static files in a subfolder of the existing portal
-# mount, so no compose/container change was needed. NOTE: a portal redeploy
-# that rsyncs with --delete would wipe /srv/landing/catcam; the source of
-# truth is the CatCam repo (site/), redeploy is one script there.
-# The product moved to its own domain; one canonical hostname (same
-# reasoning as the ask. redirect above): the estate URL 301s there.
+{$BASE_DOMAIN},
+www.{$BASE_DOMAIN},
+desk.{$BASE_DOMAIN},
+gex.{$BASE_DOMAIN},
+obs.{$BASE_DOMAIN},
+bank.{$BASE_DOMAIN},
+broker.{$BASE_DOMAIN},
+mart.{$BASE_DOMAIN},
+pay.{$BASE_DOMAIN},
+rag.{$BASE_DOMAIN},
+warehouse.{$BASE_DOMAIN},
+spark.{$BASE_DOMAIN},
+analytics.{$BASE_DOMAIN},
+ask.{$BASE_DOMAIN},
+auth.{$BASE_DOMAIN},
 catcam.{$BASE_DOMAIN} {
-    redir https://catcam.app{uri} permanent
+    import retired
 }
 
-# CatCam product site, canonical home.
+# The estate's additional host is configured privately on the box.
+{$PRIVATE_HOST:private.localhost} {
+    import retired
+}
+
+# Avoid redirecting plain HTTP fallback requests to a retired application.
+:80 {
+    respond 404
+}
+
+# Separate product domain. Its own site stays online.
 catcam.app {
     root * /srv/landing/catcam
-    # Same store-but-revalidate as the apex block: without it a CatCam site
+    # Without revalidation a CatCam site
     # deploy leaves visitors on stale files. file_server's ETag makes the
     # revalidation a cheap 304.
     header Cache-Control no-cache
@@ -224,22 +48,22 @@ www.catcam.app {
     redir https://catcam.app{uri} permanent
 }
 
-# Igor's live trade tracker. The app behind this route is a read-only
-# snapshot viewer with NO write endpoints and a fail-closed SSO gate (no
-# estate session -> 404 for everything, existence unconfirmed). Caddy adds
-# nothing here - the gating lives in the app so it applies identically on
-# direct container access. Two layers: the app can only ever serve
-# snapshot.json (tiers + %, no EUR, no contract counts), and the private
-# IBKR connector that produces that snapshot is on a network this route
-# cannot reach.
+# Trades fetches spot prices over the internal Docker network.
 trades.{$BASE_DOMAIN} {
     reverse_proxy trade-desk-web:8790
 }
 
-# IBKR 2FA intake for the trade-desk gateway daemon. Same fail-closed SSO
-# gate inside the app: no estate session -> 404 (existence unconfirmed).
-# Igor pastes his IB Key code here; the otpd daemon injects it into the
-# gateway's Second Factor dialog over authenticated VNC.
+# Only the API calls used by the Trades owner UI and their preflights.
+# The separate sign-in and OTP pages are retired.
 otp.{$BASE_DOMAIN} {
-    reverse_proxy 172.17.0.1:8791
+    @tradesControl {
+        method OPTIONS POST
+        path /owner/check /relogin /clear-closed /otp/relogin /otp/clear-closed
+    }
+    handle @tradesControl {
+        reverse_proxy 172.17.0.1:8791
+    }
+    handle {
+        import retired
+    }
 }
